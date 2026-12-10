@@ -18,12 +18,24 @@
 namespace {
 
 std::mutex g_print_mutex;
+bool g_pretty = false;  // зрозумілий вивід замість сирих рядків протоколу
+bool g_color = false;
+
+// Коди кольорів консолі (ANSI).
+const char* const kGreen = "32";
+const char* const kRed = "31";
+const char* const kCyan = "96";
+const char* const kGray = "90";
 
 // Друкують обидва потоки, тому вивід захищений mutex.
-void print(const std::string& line) {
+void print(const std::string& line, const char* color = nullptr) {
     std::lock_guard<std::mutex> lock(g_print_mutex);
-    std::cout << line << std::endl;
+    if (g_color && color) std::cout << "\x1b[" << color << "m" << line << "\x1b[0m" << std::endl;
+    else std::cout << line << std::endl;
 }
+
+// Пояснення помилки з урахуванням команди, яка її викликала.
+std::string friendly_error(const std::string& op, const std::string& code);
 
 std::string describe_error(const std::string& code) {
     if (code == "BAD_REQUEST") return "некоректний запит або аргумент";
@@ -35,6 +47,14 @@ std::string describe_error(const std::string& code) {
     if (code == "HELPER_ERROR") return "служба історії недоступна, результат не підтверджено";
     if (code == "BUSY") return "сервер зайнятий";
     return code;
+}
+
+std::string friendly_error(const std::string& op, const std::string& code) {
+    if (code == "CONFLICT" && op == "JOIN") return "ви вже в цій кімнаті";
+    if (code == "CONFLICT") return "ви не учасник цієї кімнати";
+    if (code == "DUPLICATE" && op == "HELLO") return "клієнт з таким ID уже під'єднаний";
+    if (code == "DUPLICATE" && op == "SEND") return "повідомлення з таким номером уже є";
+    return describe_error(code);
 }
 
 class ChatClient {
@@ -61,6 +81,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             waiting_for_ = rid;
+            waiting_op_ = op;
             reply_.reset();
         }
         journal_.log(id_, rid, op, "SENT");
@@ -119,20 +140,33 @@ private:
         if (!quitting_) print("З'єднання з сервером втрачено. Натисніть Enter для виходу.");
     }
 
+    // Викликається під mutex_, тому waiting_op_ читати безпечно.
     void show_reply(const std::string& line, const std::vector<std::string>& f) {
-        if (f[2] == "ERR") {
-            print(line + "    # помилка: " + describe_error(f.size() > 3 ? f[3] : ""));
-        } else {
-            print(line);
+        const std::string code = f.size() > 3 ? f[3] : "";
+        if (!g_pretty) {
+            print(f[2] == "ERR" ? line + "    # помилка: " + describe_error(code) : line);
+            return;
         }
+        if (f[2] == "ERR") print("  Помилка: " + friendly_error(waiting_op_, code), kRed);
+        else if (waiting_op_ == "JOIN") print("  Ви в кімнаті " + code, kGreen);
+        else if (waiting_op_ == "LEAVE") print("  Ви вийшли з кімнати " + code, kGreen);
+        else if (waiting_op_ == "SEND") print("  Надіслано", kGreen);
+        else if (waiting_op_ == "PROBE") print("  Перевірка пройшла: " + code, kGreen);
+        else if (waiting_op_ == "QUIT") print("  До побачення", kGray);
+        else if (waiting_op_ != "HELLO" && waiting_op_ != "HISTORY") print("  " + line, kGray);
     }
 
     void show_event(const std::string& line, const std::vector<std::string>& f) {
         std::string text;
-        if (f.size() == 6 && f[1] == "MESSAGE") text = "[" + f[3] + "] " + f[4] + ": " + f[5];
-        else if (f.size() == 4 && f[1] == "JOIN") text = "[" + f[2] + "] " + f[3] + " приєднався";
+        const char* color = kGray;
+        if (f.size() == 6 && f[1] == "MESSAGE") {
+            text = "[" + f[3] + "] " + f[4] + ": " + f[5];
+            color = kCyan;
+        } else if (f.size() == 4 && f[1] == "JOIN") text = "[" + f[2] + "] " + f[3] + " приєднався";
         else if (f.size() == 4 && f[1] == "LEAVE") text = "[" + f[2] + "] " + f[3] + " вийшов";
-        print(text.empty() ? line : line + "    # " + text);
+        if (text.empty()) print(line);
+        else if (g_pretty) print(text, color);
+        else print(line + "    # " + text);
         journal_.log(id_, f.size() > 1 ? f[1] : "?", "EVT", "RECEIVED");
     }
 
@@ -148,6 +182,7 @@ private:
     std::mutex mutex_;  // waiting_for_ та reply_
     std::condition_variable cv_;
     std::string waiting_for_;
+    std::string waiting_op_;
     std::optional<std::vector<std::string>> reply_;
     unsigned long long last_id_ = 0;
 };
@@ -200,12 +235,24 @@ int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
     int port = 50707;
     std::string id, data = "out";
-    for (int i = 1; i + 1 < argc; i += 2) {
-        std::string key = argv[i];
-        if (key == "--port") port = std::atoi(argv[i + 1]);
-        else if (key == "--id") id = argv[i + 1];
-        else if (key == "--data") data = argv[i + 1];
+    bool debug = false, forced_pretty = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string key = argv[i];
+        if (key == "--debug") debug = true;
+        else if (key == "--pretty") forced_pretty = true;
+        else if (i + 1 >= argc) break;
+        else if (key == "--port") port = std::atoi(argv[++i]);
+        else if (key == "--id") id = argv[++i];
+        else if (key == "--data") data = argv[++i];
     }
+
+    // У вікні консолі показуємо зрозумілий текст; коли вивід читає тест, лишаємо протокол.
+    HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD console_mode = 0;
+    const bool is_console = GetConsoleMode(console, &console_mode) != 0;
+    g_pretty = forced_pretty || (is_console && !debug);
+    g_color = g_pretty && is_console &&
+              SetConsoleMode(console, console_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
     if (!proto::valid_client_id(id) || port < 1 || port > 65535) {
         std::cerr << "Використання: client --port 50707 --id A|B|C|L1..L10\n";
         return 1;
@@ -228,14 +275,19 @@ int main(int argc, char** argv) {
     journal.open(data, "journal_client_" + id + ".csv", "client");
     ChatClient client(s, id, journal);
 
-    print("CLIENT PID=" + std::to_string(GetCurrentProcessId()) + " ID=" + id);
+    if (!g_pretty) print("CLIENT PID=" + std::to_string(GetCurrentProcessId()) + " ID=" + id);
     auto hello = client.request("HELLO", {});
     if (!hello || (*hello)[2] != "OK") {
         client.quitting_ = true;
         client.close();
         return 1;
     }
-    print(kHelp);
+    if (g_pretty) {
+        print("=== ChatRooms | ви: " + id + " ===", kCyan);
+        print("help - список команд", kGray);
+    } else {
+        print(kHelp);
+    }
 
     std::string line;
     bool quit_sent = false;
@@ -257,6 +309,8 @@ int main(int argc, char** argv) {
         } else if (cmd == "history") {
             auto r = client.request("HISTORY", {next_word(rest)});
             // RES;id;OK;count;msg_id;sender;text;...
+            if (g_pretty && r && (*r)[2] == "OK" && r->size() >= 4)
+                print((*r)[3] == "0" ? "  Історія порожня" : "  Історія:", kGray);
             if (r && (*r)[2] == "OK" && r->size() >= 4)
                 for (size_t i = 4; i + 2 < r->size(); i += 3)
                     print("    " + (*r)[i] + "  " + (*r)[i + 1] + ": " + (*r)[i + 2]);
